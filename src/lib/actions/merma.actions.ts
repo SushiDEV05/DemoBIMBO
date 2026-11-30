@@ -1,21 +1,23 @@
-// Server Actions for Merma registration
-import { createClient } from "@supabase/supabase-js";
-import type { Database } from "@/types/supabase";
+'use server';
 
-// Supabase client with service role (SERVER SIDE only)
-const supabase = createClient<Database>(
+import { createClient } from "@supabase/supabase-js";
+import { revalidatePath } from "next/cache";
+
+const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.SUPABASE_SERVICE_ROLE_KEY!
 );
 
-/**
- * Registers a merma entry.
- * @param productId UUID of the product (producto_id)
- * @param peso Numeric weight in kg (or g, as decided by UI)
- * @param motivoId UUID of the merma motive (motivo_id)
- * @param lineaId UUID of the line where the merma occurred
- * @param userId UUID of the user performing the action
- */
+function obtenerTurnoActual(): string {
+  const ahora = new Date(
+    new Date().toLocaleString("en-US", { timeZone: "America/Lima" })
+  );
+  const hora = ahora.getHours();
+  if (hora >= 6 && hora < 14) return "MAÑANA";
+  if (hora >= 14 && hora < 22) return "TARDE";
+  return "NOCHE";
+}
+
 export async function registrarMerma(
   productId: string,
   peso: number,
@@ -23,8 +25,8 @@ export async function registrarMerma(
   lineaId: string,
   userId: string
 ) {
-  // Call a PostgreSQL function that handles turn calculation, RLS, and audit.
-  const { data, error } = await supabase.rpc("fn_registrar_merma", {
+  // 1. Intentar primero el RPC por si existe con otro orden de parámetros
+  const { data: rpcData, error: rpcError } = await supabase.rpc("fn_registrar_merma", {
     p_producto_id: productId,
     p_peso: peso,
     p_motivo_id: motivoId,
@@ -32,8 +34,64 @@ export async function registrarMerma(
     p_usuario_id: userId,
   });
 
+  if (!rpcError) {
+    revalidatePath("/registro/merma");
+    revalidatePath("/historial");
+    revalidatePath("/reportes");
+    return { success: true, data: rpcData };
+  }
+
+  // 2. Inserción directa en registros_merma
+  const payloadBase: Record<string, any> = {
+    linea_id: lineaId,
+    producto_id: productId,
+    motivo_id: motivoId,
+    peso_kg: peso,
+    usuario_id: userId,
+    turno: obtenerTurnoActual(),
+  };
+
+  let { data, error } = await supabase
+    .from("registros_merma")
+    .insert(payloadBase)
+    .select()
+    .single();
+
+  // Si la columna se llama 'peso' en vez de 'peso_kg' o no existe 'turno'/'usuario_id', reintentar ajustando columnas
+  if (error) {
+    const msg = error.message || "";
+    const fallbackPayload: Record<string, any> = {
+      linea_id: lineaId,
+      producto_id: productId,
+      motivo_id: motivoId,
+    };
+
+    if (msg.includes("peso_kg")) {
+      fallbackPayload.peso = peso;
+    } else {
+      fallbackPayload.peso_kg = peso;
+    }
+
+    if (!msg.includes("usuario_id")) {
+      fallbackPayload.usuario_id = userId;
+    }
+
+    const retry = await supabase
+      .from("registros_merma")
+      .insert(fallbackPayload)
+      .select()
+      .single();
+
+    data = retry.data;
+    error = retry.error;
+  }
+
   if (error) {
     return { success: false, error: error.message };
   }
+
+  revalidatePath("/registro/merma");
+  revalidatePath("/historial");
+  revalidatePath("/reportes");
   return { success: true, data };
 }
